@@ -1,0 +1,227 @@
+diff --git a/agent/auxiliary_client.py b/agent/auxiliary_client.py
+index da69f040b..2c0213297 100644
+--- a/agent/auxiliary_client.py
++++ b/agent/auxiliary_client.py
+@@ -43,6 +43,7 @@ Payment / credit exhaustion fallback:
+ import json
+ import logging
+ import os
++import re
+ import threading
+ import time
+ from pathlib import Path  # noqa: F401 — used by test mocks
+@@ -471,6 +472,10 @@ def _to_openai_base_url(base_url: str) -> str:
+         rewritten = url + "/v1"
+         logger.debug("Auxiliary client: rewrote Kimi base URL %s → %s", url, rewritten)
+         return rewritten
++    if re.fullmatch(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|::1)(?::\d+)?", url):
++        rewritten = url + "/v1"
++        logger.debug("Auxiliary client: rewrote local OpenAI base URL %s → %s", url, rewritten)
++        return rewritten
+     return url
+ 
+ 
+diff --git a/hermes_cli/runtime_provider.py b/hermes_cli/runtime_provider.py
+index 1652b7203..862022c38 100644
+--- a/hermes_cli/runtime_provider.py
++++ b/hermes_cli/runtime_provider.py
+@@ -86,6 +86,17 @@ def _detect_api_mode_for_url(base_url: str) -> Optional[str]:
+     return None
+ 
+ 
++def _normalize_provider_base_url(provider: Optional[str], base_url: str) -> str:
++    """Apply provider-specific base URL repairs before runtime use."""
++    normalized_provider = (provider or "").strip().lower()
++    normalized_url = str(base_url or "").strip().rstrip("/")
++    if not normalized_url:
++        return normalized_url
++    if normalized_provider == "lmstudio" and re.fullmatch(r"https?://[^/]+(?::\d+)?", normalized_url):
++        return normalized_url + "/v1"
++    return normalized_url
++
++
+ def _auto_detect_local_model(base_url: str) -> str:
+     """Query a local server for its model name when only one model is loaded."""
+     if not base_url:
+@@ -293,6 +304,8 @@ def _resolve_runtime_from_pool_entry(
+     if api_mode == "anthropic_messages" and provider in {"opencode-zen", "opencode-go"}:
+         base_url = re.sub(r"/v1/?$", "", base_url)
+ 
++    base_url = _normalize_provider_base_url(provider, base_url)
++
+     return {
+         "provider": provider,
+         "api_mode": api_mode,
+@@ -790,6 +803,7 @@ def _resolve_explicit_runtime(
+                     "No Anthropic credentials found. Set ANTHROPIC_TOKEN or ANTHROPIC_API_KEY, "
+                     "run 'claude setup-token', or authenticate with 'claude /login'."
+                 )
++        base_url = _normalize_provider_base_url("anthropic", base_url)
+         return {
+             "provider": "anthropic",
+             "api_mode": "anthropic_messages",
+@@ -809,6 +823,7 @@ def _resolve_explicit_runtime(
+             last_refresh = creds.get("last_refresh")
+             if not explicit_base_url:
+                 base_url = creds.get("base_url", "").rstrip("/") or base_url
++        base_url = _normalize_provider_base_url("openai-codex", base_url)
+         return {
+             "provider": "openai-codex",
+             "api_mode": "codex_responses",
+@@ -840,6 +855,7 @@ def _resolve_explicit_runtime(
+             expires_at = creds.get("expires_at")
+             if not explicit_base_url:
+                 base_url = creds.get("base_url", "").rstrip("/") or base_url
++        base_url = _normalize_provider_base_url("nous", base_url)
+         return {
+             "provider": "nous",
+             "api_mode": "chat_completions",
+@@ -896,6 +912,7 @@ def _resolve_explicit_runtime(
+                 if detected:
+                     api_mode = detected
+ 
++        base_url = _normalize_provider_base_url(provider, base_url)
+         return {
+             "provider": provider,
+             "api_mode": api_mode,
+@@ -1335,6 +1352,7 @@ def resolve_runtime_provider(
+         # Strip trailing /v1 for OpenCode Anthropic models (see comment above).
+         if api_mode == "anthropic_messages" and provider in {"opencode-zen", "opencode-go"}:
+             base_url = re.sub(r"/v1/?$", "", base_url)
++        base_url = _normalize_provider_base_url(provider, base_url)
+         return {
+             "provider": provider,
+             "api_mode": api_mode,
+diff --git a/run_agent.py b/run_agent.py
+index 973f0d95d..28a94c671 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -100,6 +100,17 @@ class _OpenAIProxy:
+ 
+ OpenAI = _OpenAIProxy()
+ 
++
++def _normalize_openai_base_url_for_provider(provider: Optional[str], base_url: str) -> str:
++    """Repair provider-specific OpenAI-compatible base URLs before SDK use."""
++    normalized_provider = (provider or "").strip().lower()
++    normalized_url = str(base_url or "").strip().rstrip("/")
++    if not normalized_url:
++        return normalized_url
++    if normalized_provider == "lmstudio" and re.fullmatch(r"https?://[^/]+(?::\d+)?", normalized_url):
++        return normalized_url + "/v1"
++    return normalized_url
++
+ # Load .env from ~/.hermes/.env first, then project root as dev fallback.
+ # User-managed env files should override stale shell exports on restart.
+ from hermes_cli.env_loader import load_hermes_dotenv
+@@ -6441,6 +6452,13 @@ class AIAgent:
+         # copy locks the contract so future transport/keepalive work can't reintroduce
+         # the same class of bug.
+         client_kwargs = dict(client_kwargs)
++        normalized_base_url = _normalize_openai_base_url_for_provider(
++            self.provider, client_kwargs.get("base_url", ""),
++        )
++        if normalized_base_url:
++            client_kwargs["base_url"] = normalized_base_url
++            if getattr(self, "base_url", "") != normalized_base_url:
++                self.base_url = normalized_base_url
+         _validate_proxy_env_urls()
+         _validate_base_url(client_kwargs.get("base_url"))
+         if self.provider == "copilot-acp" or str(client_kwargs.get("base_url", "")).startswith("acp://copilot"):
+diff --git a/tests/agent/test_minimax_auxiliary_url.py b/tests/agent/test_minimax_auxiliary_url.py
+index 4444c3aad..3280f7df8 100644
+--- a/tests/agent/test_minimax_auxiliary_url.py
++++ b/tests/agent/test_minimax_auxiliary_url.py
+@@ -28,6 +28,12 @@ class TestToOpenaiBaseUrl:
+     def test_openrouter_url_unchanged(self):
+         assert _to_openai_base_url("https://openrouter.ai/api/v1") == "https://openrouter.ai/api/v1"
+ 
++    def test_lmstudio_loopback_root_gets_v1(self):
++        assert _to_openai_base_url("http://127.0.0.1:1234") == "http://127.0.0.1:1234/v1"
++
++    def test_lmstudio_localhost_root_gets_v1(self):
++        assert _to_openai_base_url("http://localhost:1234") == "http://localhost:1234/v1"
++
+     def test_anthropic_domain_unchanged(self):
+         """api.anthropic.com doesn't end with /anthropic — should be untouched."""
+         assert _to_openai_base_url("https://api.anthropic.com") == "https://api.anthropic.com"
+diff --git a/tests/hermes_cli/test_runtime_provider_resolution.py b/tests/hermes_cli/test_runtime_provider_resolution.py
+index 22c778dba..1e34f1f5a 100644
+--- a/tests/hermes_cli/test_runtime_provider_resolution.py
++++ b/tests/hermes_cli/test_runtime_provider_resolution.py
+@@ -351,6 +351,40 @@ def test_resolve_runtime_provider_lmstudio_saved_base_url_wins_over_env(monkeypa
+     assert resolved["api_key"] == "dummy-lm-api-key"
+ 
+ 
++def test_resolve_runtime_provider_lmstudio_repairs_bare_root_url(monkeypatch):
++    monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "lmstudio")
++    monkeypatch.setattr(
++        rp,
++        "_get_model_config",
++        lambda: {
++            "provider": "lmstudio",
++            "base_url": "http://127.0.0.1:1234",
++            "default": "publisher/model-a",
++        },
++    )
++    monkeypatch.setattr(
++        rp,
++        "load_pool",
++        lambda provider: type("Pool", (), {"has_credentials": lambda self: False})(),
++    )
++    monkeypatch.setattr(
++        rp,
++        "resolve_api_key_provider_credentials",
++        lambda provider: {
++            "provider": "lmstudio",
++            "api_key": "lm-token",
++            "base_url": "http://127.0.0.1:1234",
++            "source": "LM_API_KEY",
++        },
++    )
++
++    resolved = rp.resolve_runtime_provider(requested="lmstudio")
++
++    assert resolved["provider"] == "lmstudio"
++    assert resolved["api_mode"] == "chat_completions"
++    assert resolved["base_url"] == "http://127.0.0.1:1234/v1"
++
++
+ def test_resolve_runtime_provider_ai_gateway_explicit_override_skips_pool(monkeypatch):
+     def _unexpected_pool(provider):
+         raise AssertionError(f"load_pool should not be called for {provider}")
+diff --git a/tests/run_agent/test_create_openai_client_reuse.py b/tests/run_agent/test_create_openai_client_reuse.py
+index 0eac567ae..71c7e9ad1 100644
+--- a/tests/run_agent/test_create_openai_client_reuse.py
++++ b/tests/run_agent/test_create_openai_client_reuse.py
+@@ -186,3 +186,30 @@ def test_replace_primary_openai_client_survives_repeated_rebuilds():
+         "Some _create_openai_client calls returned the same object across "
+         "a teardown — rebuild is not producing fresh clients"
+     )
++
++
++def test_create_openai_client_repairs_lmstudio_root_base_url():
++    constructed: list = []
++    fake_openai = _make_fake_openai_factory(constructed)
++    with patch("hermes_logging.setup_logging", lambda *a, **k: None):
++        agent = AIAgent(
++            api_key="lm-token",
++            base_url="http://127.0.0.1:1234",
++            provider="lmstudio",
++            model="publisher/model-a",
++            quiet_mode=True,
++            skip_context_files=True,
++            skip_memory=True,
++        )
++    agent._client_kwargs = {
++        "api_key": "lm-token",
++        "base_url": "http://127.0.0.1:1234",
++    }
++
++    with patch("run_agent.OpenAI", fake_openai):
++        client = agent._create_openai_client(
++            agent._client_kwargs, reason="initial", shared=True
++        )
++
++    assert client._kwargs["base_url"] == "http://127.0.0.1:1234/v1"
++    assert agent.base_url == "http://127.0.0.1:1234/v1"
