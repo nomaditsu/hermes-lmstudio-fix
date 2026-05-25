@@ -52,4 +52,4 @@ MIT.
 
 ## Credits
 
-Original investigation in collaboration with JARVIS (Notion AI custom agent) over May 2026.
+Investigation and fix by **Raymond de Guzman** ([@nomaditsu](https://github.com/nomaditsu)).
